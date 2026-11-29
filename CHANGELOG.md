@@ -4,7 +4,7 @@ All notable changes to AgentDB are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the pre-1.0
 policy in `RELEASING.md`.
 
-## [Unreleased]
+## [0.10.0] — 2026-11-27
 
 ### Added
 - **`AgentDBMiddleware(exclude_key_prefixes=[...])`** — exact key-prefix exclusion
