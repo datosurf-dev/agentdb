@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional, Sequence
 import json
 import os
 import subprocess
@@ -97,7 +97,21 @@ class AgentDBMiddleware(GatewayAdapter):
         agent_id: str,
         conversation_started_callback: Optional[Callable[..., Any]] = None,
         capabilities: RunnerCapabilities = LOCAL_CAPABILITIES,
+        exclude_key_prefixes: Optional[Sequence[str]] = None,
     ):
+        """``exclude_key_prefixes``: keys starting with any of these are never
+        rendered into injected context.
+
+        Distinct from ``_INJECTION_EXCLUDED_KEY_PATTERNS``, which is matched as a
+        *substring* and cannot express "starts with": a prefix such as
+        ``memory/guidance/`` would, as a substring, also drop an unrelated key like
+        ``xmemory/guidance/y``, while a shorter pattern such as ``/guidance/`` drops
+        ordinary keys like ``memory/team/guidance/migration``.
+
+        A record excluded here is dropped whole, before its value is rendered, so no
+        part of a multi-line value or a Markdown bullet inside one can reach the
+        prompt. Records not matched are rendered exactly as before.
+        """
         resolved = db.config_for(agent_id)
         super().__init__(db, agent_id, profile=resolved["name"])
         self._conversation_started_callback = conversation_started_callback
@@ -106,7 +120,26 @@ class AgentDBMiddleware(GatewayAdapter):
         self._session_dir_state: dict[str, list[DirectoryRecord]] = {}
         self._session_work_log: dict[str, list[dict]] = {}
         self._capabilities = capabilities
+        #: Exact key prefixes never rendered into injected context.
+        self._excluded_key_prefixes: tuple[str, ...] = tuple(
+            p for p in (exclude_key_prefixes or ()) if isinstance(p, str) and p
+        )
         self.gateway.subscribe("conflict_detected", self._on_conflict)
+
+    def excluded_key_prefixes(self) -> tuple[str, ...]:
+        """The exact key prefixes this middleware will not render."""
+        return self._excluded_key_prefixes
+
+    @staticmethod
+    def is_excluded_by_prefix(key: str, prefixes: Sequence[str]) -> bool:
+        """True when ``key`` starts with one of ``prefixes``.
+
+        A real ``str.startswith`` test, not a substring match — that is the whole
+        point of a separate option.
+        """
+        if not isinstance(key, str):
+            return False
+        return any(key.startswith(p) for p in prefixes)
 
     def _session_scope(self, session_id: str,
                        working_dirs: Optional[list[str]] = None
@@ -705,6 +738,12 @@ class AgentDBMiddleware(GatewayAdapter):
         chunks: list[str] = []
         for record in retrieval.records:
             if any(pat in record.key for pat in self._INJECTION_EXCLUDED_KEY_PATTERNS):
+                continue
+            # Exact prefix exclusion: drops the whole record before its value is
+            # rendered, so no fragment of it can reach the prompt.
+            if self._excluded_key_prefixes and self.is_excluded_by_prefix(
+                record.key, self._excluded_key_prefixes
+            ):
                 continue
             value = record.value
             if isinstance(value, (dict, list)):

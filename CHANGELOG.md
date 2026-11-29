@@ -4,6 +4,25 @@ All notable changes to AgentDB are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the pre-1.0
 policy in `RELEASING.md`.
 
+## [Unreleased]
+
+### Added
+- **`AgentDBMiddleware(exclude_key_prefixes=[...])`** — exact key-prefix exclusion
+  from injected context.
+
+  `_INJECTION_EXCLUDED_KEY_PATTERNS` is matched as a *substring*, which cannot
+  express "starts with". A caller that owns a key namespace could not exclude it
+  precisely: `memory/guidance/` as a substring also matches a key that merely
+  contains that text, and a shorter pattern such as `/guidance/` drops ordinary keys
+  like `memory/team/guidance/migration`.
+
+  The new option matches with `key.startswith(prefix)` and drops the whole record
+  before its value is rendered, so no fragment of a multi-line value can leak. The
+  existing substring list is unchanged and still applies.
+
+  `middleware.excluded_key_prefixes()` reports the configured prefixes;
+  `AgentDBMiddleware.is_excluded_by_prefix(key, prefixes)` is the matching rule.
+
 ## [0.9.0] — 2026-11-27
 
 ### Added
