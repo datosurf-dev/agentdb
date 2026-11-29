@@ -49,6 +49,22 @@ optionally semantic similarity). Work context is built from
 The memory header is configurable text, e.g.
 `"Background context from previous sessions (supplemental — current conversation and user request take priority):"`.
 
+**Excluding records from injection.** Two distinct mechanisms, because they answer
+different questions:
+
+| Mechanism | Match | Use for |
+|---|---|---|
+| `_INJECTION_EXCLUDED_KEY_PATTERNS` | substring (`pat in record.key`) | operational metadata, e.g. `/directory_tracking/` |
+| `AgentDBMiddleware(..., exclude_key_prefixes=[...])` | exact prefix (`key.startswith(p)`) | a namespace you own, e.g. `memory/guidance/` |
+
+The prefix option drops the whole record *before* its value is rendered, so no part
+of a multi-line value — including a Markdown bullet inside one — can reach the
+prompt. Substring matching cannot express this: `memory/guidance/` as a substring
+would also match a key that merely contains the text, and a shorter pattern such as
+`/guidance/` would drop ordinary keys like `memory/team/guidance/migration`.
+`middleware.excluded_key_prefixes()` reports the configured prefixes, and
+`AgentDBMiddleware.is_excluded_by_prefix(key, prefixes)` is the matching rule.
+
 **Customisation:** capability flags are chosen in harness code (`CLAUDE_CAPABILITIES`,
 `SERVERLESS_CAPABILITIES`, `LOCAL_CAPABILITIES`, or your own `RunnerCapabilities(...)`);
 budgets and header text come from the profile in `memory.yaml`.
