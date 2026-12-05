@@ -182,9 +182,25 @@ class AssetAPI:
 
     # --- read ----------------------------------------------------------
     def get(self, key: str, *, agent_id: Optional[str] = None) -> Optional[Asset]:
-        """Fetch one asset by key, honouring read authorization."""
+        """Fetch one asset by key, honouring read authorization.
+
+        A key this caller may not read raises :class:`PermissionDenied`, exactly
+        as :meth:`AgentDB.read` does.
+
+        A *relation* carries endpoint keys in both its key and its value, so it
+        is subject to one extra check that a plain record is not: it is returned
+        only when **both endpoints** are readable. When an endpoint is not, the
+        lookup returns ``None`` rather than raising, matching what ``find()``
+        and ``related()`` do with the same record — a caller that may not see an
+        endpoint should not be able to confirm the relation exists by probing
+        its key, and the three methods must agree about what is readable.
+        """
         record = self._db.read(key, agent_id=agent_id)
-        return Asset.from_record(record) if record is not None else None
+        if record is None:
+            return None
+        if not self._relation_endpoints_readable(record, agent_id):
+            return None
+        return Asset.from_record(record)
 
     def find(
         self,
@@ -279,11 +295,24 @@ class AssetAPI:
         return True
 
     def _key_readable(self, key: str, agent_id: Optional[str]) -> bool:
-        """Whether ``key`` is readable, without raising for an absent record."""
+        """Whether ``key`` is readable, without raising for an absent record.
+
+        Uses the **record-level** rule when a record exists, so a derived
+        canonical whose sources are unreadable is not readable here even though
+        its own key is allowed by the policy. That is the same rule ``get()``
+        and ``find()`` apply to a record directly, and the reason a relation
+        must not treat such a canonical as an acceptable endpoint. An absent
+        record falls back to the key policy, so a relation to a key that has
+        never been written is still checked against the policy rather than
+        waved through.
+        """
         if self._db._permissions is None:
             return True
         if not agent_id:
             return False
+        record = self._store.get_by_key(key)
+        if record is not None:
+            return self._db._can_read_record(record, agent_id)
         return self._db._can_read_key_simple(key, agent_id)
 
     # --- relationships -------------------------------------------------

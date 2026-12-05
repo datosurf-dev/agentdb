@@ -32,6 +32,22 @@ policy in `RELEASING.md`.
   readable namespace. A relation row is now returned only when both endpoints
   are readable.
 
+- **`get()`, `find()` and `related()` now apply one endpoint rule.** `find()`
+  checked relation endpoints but `get()` did not, so a relation to an unreadable
+  asset was hidden from a listing and returned by a direct lookup of the same
+  key. `get()` now applies the same check.
+
+  The check also uses the **record-level** read rule for an existing endpoint,
+  not just the key policy. A derived canonical whose own key is readable but
+  whose sources are not is unreadable by that rule, so a relation *to* it is
+  hidden as well — previously only the key was consulted and the relation leaked
+  the existence and key of a record the caller could not read.
+
+  The denial shapes are distinct and deliberate: a key the caller may not read
+  raises `PermissionDenied` from `get()`, as before; a readable relation record
+  with an unreadable endpoint returns `None`, matching the omission `find()` and
+  `related()` apply to the same record.
+
 ### Notes
 - `select_unique()` is unchanged and remains the guidance lookup: a key with
   multiple live records still selects nothing, and a denied record is not

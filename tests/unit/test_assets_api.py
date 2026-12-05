@@ -296,6 +296,141 @@ class TestReadAuthorizationOnBulkReads:
         self._seed(db)
         assert db.assets.find(agent_id="reader", prefix="memory/provider/") == []
 
+class TestRelationshipEndpointAuthorizationIsUniform:
+    """``get``, ``find`` and ``related`` apply the same endpoint rule.
+
+    Regression: ``find()`` checked relation endpoints but ``get()`` did not, so
+    a relation to an unreadable asset was hidden from a listing and returned by
+    a direct lookup. This class also pins the rule to the *record-level* read
+    check, so a derived canonical whose sources are unreadable is not an
+    acceptable endpoint even though its own key is readable.
+    """
+
+    # ``reader`` may read the relation namespace and memory/working/, but not
+    # memory/provider/. Reads of the relation namespace are granted so the
+    # endpoint check — not the key policy — is what must hide the relation.
+    POLICY = (
+        "default_policy: deny\n"
+        "agents:\n"
+        "  reader:\n"
+        "    can_write: ['memory/working/', 'memory/provider/',\n"
+        "                 'memory/canonical/', 'relation:*']\n"
+        "    can_read: ['memory/working/', 'memory/canonical/', 'relation:*']\n"
+    )
+
+    @pytest.fixture
+    def db(self, tmp_path: Path) -> AgentDB:
+        policy = tmp_path / "permissions.yaml"
+        policy.write_text(self.POLICY)
+        return AgentDB(memory_dir=tmp_path, permissions_path=policy)
+
+    @staticmethod
+    def _relation_key(from_key: str, to_key: str, kind: str = "references") -> str:
+        return f"relation:{kind}:{from_key}->{to_key}"
+
+    def _seed_hidden_endpoint(self, db: AgentDB) -> str:
+        db.assets.put("memory/working/task", "visible", agent_id="reader")
+        db.assets.put("memory/provider/hidden", {"ep": "internal"}, agent_id="reader")
+        db.assets.relate(
+            "memory/working/task", "memory/provider/hidden", "references",
+            agent_id="reader",
+        )
+        return self._relation_key("memory/working/task", "memory/provider/hidden")
+
+    # --- direct lookup: denial follows the get() contract -----------------
+
+    def test_get_hides_a_relation_to_an_unreadable_endpoint(self, db):
+        """Regression: get() returned the relation find() refused to list."""
+        rel_key = self._seed_hidden_endpoint(db)
+        assert db.assets.get(rel_key, agent_id="reader") is None
+
+    def test_get_denies_rather_than_disclosing_the_endpoint_key(self, db):
+        """The denial must not reveal which endpoint was unreadable."""
+        rel_key = self._seed_hidden_endpoint(db)
+        asset = db.assets.get(rel_key, agent_id="reader")
+        assert asset is None
+
+    def test_get_of_a_denied_relation_mirrors_a_denied_key(self, db):
+        """The two denial shapes, stated explicitly.
+
+        A plain denied key keeps the existing ``get()`` contract and raises. A
+        relation whose *endpoint* is denied returns ``None``, because the
+        relation record itself is readable and only its contents are not — and
+        ``find()``/``related()`` omit the same record. Neither shape discloses
+        the endpoint.
+        """
+        rel_key = self._seed_hidden_endpoint(db)
+        with pytest.raises(PermissionDenied):
+            db.assets.get("memory/provider/hidden", agent_id="reader")
+        assert db.assets.get(rel_key, agent_id="reader") is None
+
+    def test_get_still_returns_a_fully_readable_relation(self, db):
+        db.assets.put("memory/working/alpha", "a", agent_id="reader")
+        db.assets.put("memory/working/beta", "b", agent_id="reader")
+        db.assets.relate("memory/working/alpha", "memory/working/beta", "references",
+                         agent_id="reader")
+        rel_key = self._relation_key("memory/working/alpha", "memory/working/beta")
+        asset = db.assets.get(rel_key, agent_id="reader")
+        assert asset is not None and asset.key == rel_key
+
+    def test_get_of_a_plain_unreadable_key_still_raises(self, db):
+        """Non-relation denials keep raising, as before."""
+        db.assets.put("memory/provider/hidden", "x", agent_id="reader")
+        with pytest.raises(PermissionDenied):
+            db.assets.get("memory/provider/hidden", agent_id="reader")
+
+    # --- list / traversal: omit and keep readable neighbours ---------------
+
+    def test_find_omits_the_denied_relation_and_keeps_readable_neighbours(self, db):
+        self._seed_hidden_endpoint(db)
+        db.assets.put("memory/working/alpha", "a", agent_id="reader")
+        db.assets.put("memory/working/beta", "b", agent_id="reader")
+        db.assets.relate("memory/working/alpha", "memory/working/beta", "references",
+                         agent_id="reader")
+        keys = [a.key for a in db.assets.find(agent_id="reader")]
+        denied = self._relation_key("memory/working/task", "memory/provider/hidden")
+        readable = self._relation_key("memory/working/alpha", "memory/working/beta")
+        assert denied not in keys
+        assert readable in keys
+
+    def test_related_omits_the_denied_endpoint_and_keeps_readable_ones(self, db):
+        db.assets.put("memory/working/task", "visible", agent_id="reader")
+        db.assets.put("memory/provider/hidden", {"ep": "internal"}, agent_id="reader")
+        db.assets.put("memory/working/beta", "b", agent_id="reader")
+        db.assets.relate("memory/working/task", "memory/provider/hidden", "references",
+                         agent_id="reader")
+        db.assets.relate("memory/working/task", "memory/working/beta", "references",
+                         agent_id="reader")
+        related = db.assets.related("memory/working/task", agent_id="reader")
+        assert [a.key for a in related] == ["memory/working/beta"]
+
+    # --- the endpoint rule is the record-level rule, not the key rule -----
+
+    def _seed_canonical_with_unreadable_source(self, db: AgentDB) -> str:
+        """A readable-key canonical derived from an unreadable source."""
+        source = db.assets.put("memory/provider/source", "secret", agent_id="reader")
+        canonical = db.assets.put("memory/canonical/c1", "derived", agent_id="reader")
+        record = db._store.get_by_id(canonical.id)
+        record.kind = "derived_canonical"
+        record.source_record_ids = [source.id]
+        return canonical.key
+
+    def test_a_canonical_with_unreadable_sources_is_not_a_valid_endpoint(self, db):
+        """Lineage matters: its key is readable, its sources are not."""
+        canonical_key = self._seed_canonical_with_unreadable_source(db)
+        assert db._can_read_record(db._store.get_by_key(canonical_key), "reader") is False
+        # The canonical itself is hidden from a listing...
+        assert canonical_key not in [a.key for a in db.assets.find(agent_id="reader")]
+        # ...so a relation *to* it must be hidden too.
+        db.assets.put("memory/working/task", "visible", agent_id="reader")
+        db.assets.relate("memory/working/task", canonical_key, "references",
+                         agent_id="reader")
+        rel_key = self._relation_key("memory/working/task", canonical_key)
+        assert rel_key not in [a.key for a in db.assets.find(agent_id="reader")]
+        assert db.assets.get(rel_key, agent_id="reader") is None
+        assert db.assets.related("memory/working/task", agent_id="reader") == []
+
+
 class TestRelationshipReadAuthorization:
     """Relations must not disclose an endpoint the caller cannot read."""
 
