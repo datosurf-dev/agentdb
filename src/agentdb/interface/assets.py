@@ -201,20 +201,44 @@ class AssetAPI:
         **No ranking.** Results are ordered by creation time, oldest first, so a
         caller can apply whatever relevance model it holds. This is the central
         difference from ``AgentDB.retrieve``.
+
+        **Read authorization applies to every returned record.** A caller sees
+        only records ``get()`` would let it read; anything else is omitted
+        rather than raised, so one unreadable record cannot hide the readable
+        ones beside it. Authorization runs *before* ``limit``, so a limit is a
+        limit on results the caller is allowed to see — it can never be used to
+        pull a denied record into a short page. When a permissions policy is
+        configured and no ``agent_id`` is supplied, the caller is unidentified
+        and nothing is readable: ``find()`` returns an empty list.
+
+        ``agent_id`` keeps its existing meaning as an *author* filter on top of
+        that: passing it returns only records that caller wrote. The two are
+        distinct — authorship is not access — and this method does not separate
+        them. A caller that may read another author's record can still fetch it
+        with ``get()``, but has no way to list it here, because there is no
+        separate "caller identity" argument. Widening ``agent_id`` to mean both
+        would be an API change; until then, use ``get()`` for a known key.
+
+        This is a *read* operation. It never raises for a denied record; denial
+        shows up as omission. Use ``get()`` when a denial should be an error.
         """
-        # ``list_all`` already excludes archived records; unarchiving is not a
-        # supported operation, so ``include_archived`` only ever widens to what
-        # the store will return.
         records = self._store.list_all()
         assets = []
         for record in records:
             if not include_archived and record.archived:
                 continue
-            if agent_id is not None and record.agent_id != agent_id:
-                continue
             if type is not None and (getattr(record, "kind", "source") or "source") != type:
                 continue
             if prefix is not None and not record.key.startswith(prefix):
+                continue
+            # Authorization before any caller-visible filtering that follows.
+            if not self._readable(record, agent_id):
+                continue
+            # Relation rows carry endpoint keys in both their key and their
+            # body; hide the row unless both endpoints are readable.
+            if not self._relation_endpoints_readable(record, agent_id):
+                continue
+            if agent_id is not None and record.agent_id != agent_id:
                 continue
             asset = Asset.from_record(record)
             if not include_expired and asset.expired:
@@ -223,6 +247,44 @@ class AssetAPI:
 
         assets.sort(key=lambda a: (a.created_at, a.id))
         return assets[:limit] if limit is not None else assets
+
+    # --- authorization --------------------------------------------------
+    def _readable(self, record: MemoryRecord, agent_id: Optional[str]) -> bool:
+        """Whether ``agent_id`` may read ``record`` under the configured policy.
+
+        Reuses ``AgentDB``'s own rule — the same one ``get()``, ``read()`` and
+        ``select_unique()`` apply — so one API cannot disagree with another
+        about who may see what.
+        """
+        return self._db._can_read_record(record, agent_id)
+
+    def _relation_endpoints_readable(
+        self, record: MemoryRecord, agent_id: Optional[str]
+    ) -> bool:
+        """Hide a relation row when either endpoint is unreadable.
+
+        A relation's key embeds both endpoints (``relation:<kind>:<from>-><to>``)
+        and its value repeats them, so returning the row would disclose a key
+        the caller may not read even though the row itself sits in a readable
+        namespace. Non-relation records are unaffected.
+        """
+        if (getattr(record, "kind", "source") or "source") != "relation":
+            return True
+        body = record.value if isinstance(record.value, dict) else {}
+        for endpoint in (body.get("from"), body.get("to")):
+            if not endpoint:
+                continue
+            if not self._key_readable(endpoint, agent_id):
+                return False
+        return True
+
+    def _key_readable(self, key: str, agent_id: Optional[str]) -> bool:
+        """Whether ``key`` is readable, without raising for an absent record."""
+        if self._db._permissions is None:
+            return True
+        if not agent_id:
+            return False
+        return self._db._can_read_key_simple(key, agent_id)
 
     # --- relationships -------------------------------------------------
     def relate(
@@ -252,7 +314,14 @@ class AssetAPI:
         agent_id: Optional[str] = None,
         kind: Optional[str] = None,
     ) -> list:
-        """Assets explicitly related to ``key``. Never a semantic expansion."""
+        """Assets explicitly related to ``key``. Never a semantic expansion.
+
+        Only readable endpoints are returned. A relation to a record this caller
+        may not read is omitted, not raised: one unreadable neighbour must not
+        make an otherwise readable asset appear unrelated. The relation row
+        itself is subject to the same read authorization as any other record,
+        including the endpoint check in ``find()``.
+        """
         prefix = f"{Relation.RELATION_PREFIX}{kind}:" if kind else Relation.RELATION_PREFIX
         found = []
         for relation in self.find(prefix=prefix, agent_id=agent_id, type="relation"):
@@ -260,7 +329,11 @@ class AssetAPI:
             if body.get("from") != key:
                 continue
             target = body.get("to")
-            asset = self.get(target, agent_id=agent_id) if target else None
+            if not target:
+                continue
+            # ``find()`` has already confirmed both endpoints are readable, so
+            # this cannot raise; the guard documents the invariant.
+            asset = self.get(target, agent_id=agent_id) if self._key_readable(target, agent_id) else None
             if asset is not None:
                 found.append(asset)
         return found

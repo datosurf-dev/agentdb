@@ -193,6 +193,204 @@ class TestGovernanceIsPreserved:
             db.assets.get("secret/key", agent_id="locked")
 
 
+class TestReadAuthorizationOnBulkReads:
+    """Authorization applies to every record a bulk read returns.
+
+    Regression: ``find()`` filtered by author only, so an agent could write a
+    record it was forbidden to read and then read it back through ``find()``
+    while ``get()`` denied the same key. Authorization now runs before records
+    are returned or a limit is applied.
+    """
+
+    # An agent that may WRITE memory/provider/ but only READ memory/working/.
+    # Writes are permitted so the forbidden record can exist at all.
+    POLICY = (
+        "default_policy: deny\n"
+        "agents:\n"
+        "  reader:\n"
+        "    can_write: ['memory/working/', 'memory/provider/', 'relation:*']\n"
+        "    can_read: ['memory/working/']\n"
+        "  writer:\n"
+        "    can_write: ['memory/working/']\n"
+        "    can_read: ['memory/working/']\n"
+    )
+
+    @pytest.fixture
+    def db(self, tmp_path: Path) -> AgentDB:
+        policy = tmp_path / "permissions.yaml"
+        policy.write_text(self.POLICY)
+        return AgentDB(memory_dir=tmp_path, permissions_path=policy)
+
+    def _seed(self, db: AgentDB) -> None:
+        db.assets.put("memory/provider/secret", {"api": "internal"}, agent_id="reader")
+        db.assets.put("memory/working/task", "visible", agent_id="reader")
+
+    def test_get_denies_the_unwritable_record(self, db):
+        """The baseline the gap was measured against: get() denies."""
+        self._seed(db)
+        with pytest.raises(PermissionDenied):
+            db.assets.get("memory/provider/secret", agent_id="reader")
+
+    def test_find_does_not_return_a_denied_record(self, db):
+        """Regression: find() returned the record get() refused."""
+        self._seed(db)
+        keys = [a.key for a in db.assets.find(agent_id="reader")]
+        assert "memory/provider/secret" not in keys
+        assert "memory/working/task" in keys
+
+    def test_find_returns_readable_records_only(self, db):
+        """Readable records still appear — the fix hides, it does not empty."""
+        self._seed(db)
+        found = db.assets.find(agent_id="reader")
+        assert [a.key for a in found] == ["memory/working/task"]
+        assert found[0].value == "visible"
+
+    @pytest.mark.parametrize("limit", [1, 2, 5, 100])
+    def test_limit_counts_only_readable_records(self, db, limit):
+        """A limit is applied after authorization, never before."""
+        self._seed(db)
+        keys = [a.key for a in db.assets.find(agent_id="reader", limit=limit)]
+        assert "memory/provider/secret" not in keys
+        assert keys == ["memory/working/task"][:limit]
+
+    def test_limit_of_one_never_pulls_in_a_denied_record(self, db):
+        """The denied record sorts first, so a naive limit would return it."""
+        db.assets.put("memory/provider/a_first", "denied", agent_id="reader")
+        db.assets.put("memory/working/b_later", "visible", agent_id="reader")
+        keys = [a.key for a in db.assets.find(agent_id="reader", limit=1)]
+        assert keys == ["memory/working/b_later"]
+
+    def test_find_without_identity_under_a_policy_returns_nothing(self, db):
+        """A configured policy with no caller identity is unreadable, not open."""
+        self._seed(db)
+        assert db.assets.find() == []
+
+    def test_find_without_identity_does_not_raise(self, db):
+        """An unauthenticated bulk read abstains; it does not error out."""
+        self._seed(db)
+        assert db.assets.find(limit=10) == []
+
+    def test_trusted_mode_still_returns_everything(self, tmp_path):
+        """With no policy configured, behaviour is unchanged."""
+        db = AgentDB(memory_dir=tmp_path)
+        db.assets.put("memory/anything/a", 1, agent_id="bot_a")
+        db.assets.put("memory/anything/b", 2, agent_id="bot_b")
+        assert len(db.assets.find()) == 2
+
+    def test_agent_id_is_an_author_filter_not_an_access_switch(self, db):
+        """Documented limitation: find() cannot list another author's records.
+
+        ``agent_id`` is both the caller identity (authorization) and the author
+        filter, so a permitted caller sees nothing written by someone else. The
+        readable record is still reachable by key through ``get()``.
+        """
+        # ``writer`` may read this namespace but cannot list ``reader``'s record,
+        # because find() filters by author as well as authorizing.
+        db.assets.put("memory/working/task", "visible", agent_id="reader")
+        assert db.assets.find(agent_id="writer") == []
+        # The record is still readable by key, so this is a listing limit only.
+        assert db.assets.get("memory/working/task", agent_id="writer").key == "memory/working/task"
+
+    def test_prefix_filter_cannot_be_used_to_probe_denied_keys(self, db):
+        """filtering by prefix does not bypass authorization."""
+        self._seed(db)
+        assert db.assets.find(agent_id="reader", prefix="memory/provider/") == []
+
+class TestRelationshipReadAuthorization:
+    """Relations must not disclose an endpoint the caller cannot read."""
+
+    # The caller may read the relation namespace itself; the endpoint check
+    # is therefore what hides a relation to an unreadable asset.
+    POLICY = (
+        "default_policy: deny\n"
+        "agents:\n"
+        "  reader:\n"
+        "    can_write: ['memory/working/', 'memory/provider/', 'relation:*']\n"
+        "    can_read: ['memory/working/', 'relation:*']\n"
+    )
+
+    @pytest.fixture
+    def db(self, tmp_path: Path) -> AgentDB:
+        policy = tmp_path / "permissions.yaml"
+        policy.write_text(self.POLICY)
+        return AgentDB(memory_dir=tmp_path, permissions_path=policy)
+
+    def _seed(self, db: AgentDB) -> None:
+        db.assets.put("memory/working/task", "visible", agent_id="reader")
+        db.assets.put("memory/provider/hidden", {"ep": "internal"}, agent_id="reader")
+        db.assets.relate(
+            "memory/working/task", "memory/provider/hidden", "references",
+            agent_id="reader",
+        )
+
+    def test_related_omits_an_unreadable_endpoint(self, db):
+        """Regression: one denied neighbour raised and broke the whole listing."""
+        self._seed(db)
+        assert db.assets.related("memory/working/task", agent_id="reader") == []
+
+    def test_related_does_not_raise_on_a_denied_endpoint(self, db):
+        """A denied neighbour is omitted, not raised."""
+        self._seed(db)
+        db.assets.related("memory/working/task", agent_id="reader")  # must not raise
+
+    def test_relation_rows_hide_unreadable_endpoint_keys(self, db):
+        """The relation row embeds the endpoint key in its key and value."""
+        self._seed(db)
+        for asset in db.assets.find(agent_id="reader", type="relation"):
+            assert "memory/provider/hidden" not in asset.key
+            assert "memory/provider/hidden" not in str(asset.value)
+
+    def test_related_returns_readable_endpoints(self, db):
+        """A relation between two readable assets still resolves."""
+        db.assets.put("memory/working/alpha", "a", agent_id="reader")
+        db.assets.put("memory/working/beta", "b", agent_id="reader")
+        db.assets.relate("memory/working/alpha", "memory/working/beta", "references",
+                         agent_id="reader")
+        related = db.assets.related("memory/working/alpha", agent_id="reader")
+        assert [a.key for a in related] == ["memory/working/beta"]
+
+class TestSelectUniqueForGuidance:
+    """``select_unique()`` stays the guidance lookup; ambiguity is not resolved."""
+
+    POLICY = (
+        "default_policy: deny\n"
+        "agents:\n"
+        "  reader:\n"
+        "    can_write: ['memory/working/', 'memory/provider/']\n"
+        "    can_read: ['memory/working/']\n"
+    )
+
+    @pytest.fixture
+    def db(self, tmp_path: Path) -> AgentDB:
+        policy = tmp_path / "permissions.yaml"
+        policy.write_text(self.POLICY)
+        return AgentDB(memory_dir=tmp_path, permissions_path=policy)
+
+    def test_one_live_record_is_selected(self, db):
+        db.assets.put("memory/working/guidance", "do the thing", agent_id="reader")
+        record = db.select_unique("memory/working/guidance", agent_id="reader")
+        assert record is not None and record.value == "do the thing"
+
+    def test_two_live_records_select_nothing(self, db):
+        """A key with multiple live records must yield no selected guidance."""
+        db.assets.put("memory/working/guidance", "first", agent_id="reader")
+        db.assets.put("memory/working/guidance", "second", agent_id="reader")
+        assert db.select_unique("memory/working/guidance", agent_id="reader") is None
+
+    def test_a_denied_record_selects_nothing(self, db):
+        db.assets.put("memory/provider/guidance", "secret", agent_id="reader")
+        assert db.select_unique("memory/provider/guidance", agent_id="reader") is None
+
+    def test_select_unique_is_unaffected_by_the_find_fix(self, db):
+        """The bulk-read fix must not change the guidance lookup's contract."""
+        for i in range(3):
+            db.assets.put("memory/working/g", f"v{i}", agent_id="reader")
+        assert db.select_unique("memory/working/g", agent_id="reader") is None
+        # find() can still show the readable siblings, which is how a caller
+        # inspects why selection abstained.
+        assert len(db.assets.find(agent_id="reader", prefix="memory/working/g")) == 3
+
+
 class TestLegacyBehaviourUnchanged:
     def test_retrieve_still_ranks(self, db):
         """The rich API keeps its composite scoring; only the new path is neutral."""

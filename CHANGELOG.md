@@ -4,6 +4,43 @@ All notable changes to AgentDB are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the pre-1.0
 policy in `RELEASING.md`.
 
+## [Unreleased]
+
+### Fixed
+- **`db.assets.find()` applied no read authorization.** It enumerated the whole
+  store and filtered by author (`agent_id`), never consulting the permission
+  router. Under a deny-by-default policy an agent could write a record it was
+  forbidden to read and then read it back through `find()`, while `get()`
+  denied the same key — and with no `agent_id` supplied it returned denied
+  records to an unidentified caller.
+
+  `find()` now authorizes each record with the same rule `get()`, `read()` and
+  `select_unique()` already use, *before* any record is returned or `limit` is
+  applied. A denied record is omitted rather than raised, so one unreadable
+  record cannot hide the readable ones beside it, and a `limit` counts only
+  results the caller may see. With a policy configured and no caller identity,
+  `find()` returns an empty list.
+
+- **`db.assets.related()` raised on an unreadable neighbour.** One endpoint the
+  caller could not read raised `PermissionDenied` out of the whole call, so a
+  readable asset appeared to have no relations at all. Unreadable endpoints are
+  now omitted.
+
+- **Relation rows disclosed unreadable endpoint keys.** A relation's key embeds
+  both endpoints (`relation:<kind>:<from>-><to>`) and its value repeats them, so
+  a row could expose a key the caller may not read even though the row sits in a
+  readable namespace. A relation row is now returned only when both endpoints
+  are readable.
+
+### Notes
+- `select_unique()` is unchanged and remains the guidance lookup: a key with
+  multiple live records still selects nothing, and a denied record is not
+  selected.
+- `find()`'s `agent_id` is both the caller identity and the author filter, so a
+  permitted caller cannot *list* another author's records, though it can still
+  `get()` them by key. This is documented on the method; separating the two
+  would be an API change.
+
 ## [0.10.0] — 2026-11-27
 
 ### Added
