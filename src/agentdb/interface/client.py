@@ -476,6 +476,13 @@ class AgentDB:
         self.audit_log = AuditLog(db_path)
         self._system = SystemStats(db_path)
 
+        # Neutral asset view over the same store. Additive: it shares the store
+        # and the permission router, changes no existing behaviour, and gives
+        # callers a way to manage assets without inheriting the ranking and
+        # lifecycle strategy baked into ``retrieve()``.
+        from .assets import AssetAPI
+        self.assets = AssetAPI(self)
+
         # Initialize outcomes table
         self._init_outcomes_table()
 
@@ -793,8 +800,13 @@ class AgentDB:
         observed_at: Optional["datetime"] = None,
         effective_from: Optional["datetime"] = None,
         effective_until: Optional["datetime"] = None,
+        kind: str = "source",
     ) -> MemoryRecord:
         """Write a memory record.
+
+        ``kind`` is the asset type used by the neutral ``db.assets`` API. It
+        defaults to ``"source"``, the store's existing default, so every current
+        caller is unaffected.
 
         ``approval`` (OD-2): a trusted host may submit verified approval evidence
         as ``{principal, mechanism, timestamp, digest}``. If present and its
@@ -848,6 +860,7 @@ class AgentDB:
             observed_at=observed_at,
             effective_from=effective_from,
             effective_until=effective_until,
+            kind=kind,
         )
 
         # FINAL-HARDENING §4: caller-supplied approval metadata is stored as
