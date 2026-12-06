@@ -4,7 +4,7 @@ All notable changes to AgentDB are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the pre-1.0
 policy in `RELEASING.md`.
 
-## [Unreleased]
+## [0.11.0] — 2026-12-06
 
 ### Added
 - **Atomic asset replacement — `db.assets.put(..., replace=True)`.**
@@ -89,6 +89,15 @@ policy in `RELEASING.md`.
   permitted caller cannot *list* another author's records, though it can still
   `get()` them by key. This is documented on the method; separating the two
   would be an API change.
+
+  Retention is consumer-defined: superseded rows are archived, never decayed,
+  deduplicated, consolidated or deleted by the library.
+
+### Fixed
+- **MCP server imports under `mcp` 2.x.** `mcp.server.fastmcp.FastMCP` was renamed
+  to `mcp.server.mcpserver.MCPServer`. The import now falls back to the new name,
+  so the optional `mcp` extra works on both majors without pinning either. All 12
+  MCP tests pass on `mcp` 2.3.0 and the module still imports on 1.30.0.
 
 ## [0.10.0] — 2026-11-27
 

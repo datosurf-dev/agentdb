@@ -9,7 +9,13 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from mcp.server.fastmcp import FastMCP
+try:  # mcp < 2
+    from mcp.server.fastmcp import FastMCP
+except ImportError:  # pragma: no cover - exercised by the mcp>=2 install
+    # mcp 2.x renamed FastMCP to MCPServer. Both expose the `tool()` decorator
+    # and `run()`, which is all this module uses, so the alias is enough — no
+    # behavioural change and no version pin either side of the upgrade.
+    from mcp.server.mcpserver import MCPServer as FastMCP
 
 from agentdb import AgentDB
 
