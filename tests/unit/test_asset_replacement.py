@@ -224,7 +224,9 @@ def test_repeated_identical_write_is_idempotent_for_readers(db):
     for _ in range(3):
         _put(db, value={"v": 1})
     assert len(_live(db, "k")) == 1
-    assert len([a for a in db.assets.find(prefix="k")]) == 1
+    # Caller identity is required: `find()` applies the same endpoint
+    # authorization as `get()` (fix/asset-read-authorization).
+    assert len([a for a in db.assets.find(prefix="k", agent_id="a")]) == 1
 
 
 def test_single_live_asset_survives_restart(tmp_path):
