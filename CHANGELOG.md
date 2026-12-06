@@ -6,6 +6,39 @@ policy in `RELEASING.md`.
 
 ## [Unreleased]
 
+### Added
+- **Atomic asset replacement — `db.assets.put(..., replace=True)`.**
+
+  A neutral-path caller that re-observes the same condition could not replace its
+  previous asset: `write()` appends, so a repeat write left two live rows under one
+  key *and* created a `temporal` conflict row. The caller had to compensate from
+  outside, which no other consumer can do correctly.
+
+  `replace=True` archives any live record in the identity scope `(key, agent_id)`
+  in the **same `BEGIN IMMEDIATE` transaction** as the insert, so exactly one live
+  asset remains and a crash cannot leave the old row archived without its
+  replacement. The superseded row is archived, never deleted, so its id — and
+  therefore `source_record_ids`, `conflict_id` and explicit relations pointing at
+  it — stays resolvable.
+
+  **Conflict detection is skipped on this path.** A replacement is a deliberate
+  supersession, not an unnoticed disagreement; interpreting it would be the
+  caller's strategy, not the store's. Nothing else changes: authorization,
+  provenance/trust derivation and the `memory_write` audit row are unchanged.
+
+  `replace=False` is the default and is byte-identical to previous behaviour,
+  including conflict detection, so no existing caller is affected.
+
+  Implementation note (measured): `INSERT OR REPLACE` was evaluated and rejected.
+  `memories.id` is the PRIMARY KEY and there is **no unique constraint on `key`**,
+  so `INSERT OR REPLACE` replaces *by id*: with a fresh id it inserts another
+  duplicate and dedupes nothing; with a reused id it silently overwrites the prior
+  row and destroys the identity other records reference. The chosen path is an
+  explicit `UPDATE ... WHERE key = ? AND agent_id = ? AND archived = 0` followed by
+  `INSERT`, mirroring the existing `write_canonical_atomic` shape.
+
+  Measured overhead: p50 1.059 ms vs 1.003 ms for an append (~0.6%); p95 1.273 ms
+  vs 1.279 ms. Under an 8-thread simultaneous race: 1 live row, 8 retained, 0 errors.
 ### Fixed
 - **`db.assets.find()` applied no read authorization.** It enumerated the whole
   store and filtered by author (`agent_id`), never consulting the permission

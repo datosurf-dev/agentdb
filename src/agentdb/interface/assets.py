@@ -146,12 +146,23 @@ class AssetAPI:
         metadata: Optional[dict] = None,
         expires_at: Optional[datetime] = None,
         session_id: Optional[str] = None,
+        replace: bool = False,
     ) -> Asset:
         """Store or replace an asset. Returns the stored view.
 
         Authorization, provenance and versioning are the existing ones: this
         delegates to ``AgentDB.write`` so permission checks, trust assignment
         and the write audit trail behave exactly as they always did.
+
+        ``replace=True`` makes the write *atomic replacement* within the identity
+        scope ``(key, agent_id)``: any live asset in that scope is archived in
+        the same transaction as the insert, so exactly one live asset remains
+        and a repeat observation of the same condition cannot accumulate
+        duplicates. Conflict detection is skipped on that path (a replacement is
+        a supersession, not a disagreement).
+
+        The default is ``False``, so every existing caller keeps the previous
+        append behaviour byte for byte.
         """
         metadata = dict(metadata or {})
         record = self._db.write(
@@ -162,6 +173,7 @@ class AssetAPI:
             session_id=session_id,
             expiry_time=expires_at,
             kind=type,
+            replace=replace,
             **{k: v for k, v in metadata.items()
                if k in ("observed_at", "workspace_id", "repository_id",
                         "environment", "task_type", "effective_from",
