@@ -4,6 +4,101 @@ All notable changes to AgentDB are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the pre-1.0
 policy in `RELEASING.md`.
 
+## [0.11.0] — 2026-12-06
+
+### Added
+- **Atomic asset replacement — `db.assets.put(..., replace=True)`.**
+
+  A neutral-path caller that re-observes the same condition could not replace its
+  previous asset: `write()` appends, so a repeat write left two live rows under one
+  key *and* created a `temporal` conflict row. The caller had to compensate from
+  outside, which no other consumer can do correctly.
+
+  `replace=True` archives any live record in the identity scope `(key, agent_id)`
+  in the **same `BEGIN IMMEDIATE` transaction** as the insert, so exactly one live
+  asset remains and a crash cannot leave the old row archived without its
+  replacement. The superseded row is archived, never deleted, so its id — and
+  therefore `source_record_ids`, `conflict_id` and explicit relations pointing at
+  it — stays resolvable.
+
+  **Conflict detection is skipped on this path.** A replacement is a deliberate
+  supersession, not an unnoticed disagreement; interpreting it would be the
+  caller's strategy, not the store's. Nothing else changes: authorization,
+  provenance/trust derivation and the `memory_write` audit row are unchanged.
+
+  `replace=False` is the default and is byte-identical to previous behaviour,
+  including conflict detection, so no existing caller is affected.
+
+  Implementation note (measured): `INSERT OR REPLACE` was evaluated and rejected.
+  `memories.id` is the PRIMARY KEY and there is **no unique constraint on `key`**,
+  so `INSERT OR REPLACE` replaces *by id*: with a fresh id it inserts another
+  duplicate and dedupes nothing; with a reused id it silently overwrites the prior
+  row and destroys the identity other records reference. The chosen path is an
+  explicit `UPDATE ... WHERE key = ? AND agent_id = ? AND archived = 0` followed by
+  `INSERT`, mirroring the existing `write_canonical_atomic` shape.
+
+  Measured overhead: p50 1.059 ms vs 1.003 ms for an append (~0.6%); p95 1.273 ms
+  vs 1.279 ms. Under an 8-thread simultaneous race: 1 live row, 8 retained, 0 errors.
+### Fixed
+- **`db.assets.find()` applied no read authorization.** It enumerated the whole
+  store and filtered by author (`agent_id`), never consulting the permission
+  router. Under a deny-by-default policy an agent could write a record it was
+  forbidden to read and then read it back through `find()`, while `get()`
+  denied the same key — and with no `agent_id` supplied it returned denied
+  records to an unidentified caller.
+
+  `find()` now authorizes each record with the same rule `get()`, `read()` and
+  `select_unique()` already use, *before* any record is returned or `limit` is
+  applied. A denied record is omitted rather than raised, so one unreadable
+  record cannot hide the readable ones beside it, and a `limit` counts only
+  results the caller may see. With a policy configured and no caller identity,
+  `find()` returns an empty list.
+
+- **`db.assets.related()` raised on an unreadable neighbour.** One endpoint the
+  caller could not read raised `PermissionDenied` out of the whole call, so a
+  readable asset appeared to have no relations at all. Unreadable endpoints are
+  now omitted.
+
+- **Relation rows disclosed unreadable endpoint keys.** A relation's key embeds
+  both endpoints (`relation:<kind>:<from>-><to>`) and its value repeats them, so
+  a row could expose a key the caller may not read even though the row sits in a
+  readable namespace. A relation row is now returned only when both endpoints
+  are readable.
+
+- **`get()`, `find()` and `related()` now apply one endpoint rule.** `find()`
+  checked relation endpoints but `get()` did not, so a relation to an unreadable
+  asset was hidden from a listing and returned by a direct lookup of the same
+  key. `get()` now applies the same check.
+
+  The check also uses the **record-level** read rule for an existing endpoint,
+  not just the key policy. A derived canonical whose own key is readable but
+  whose sources are not is unreadable by that rule, so a relation *to* it is
+  hidden as well — previously only the key was consulted and the relation leaked
+  the existence and key of a record the caller could not read.
+
+  The denial shapes are distinct and deliberate: a key the caller may not read
+  raises `PermissionDenied` from `get()`, as before; a readable relation record
+  with an unreadable endpoint returns `None`, matching the omission `find()` and
+  `related()` apply to the same record.
+
+### Notes
+- `select_unique()` is unchanged and remains the guidance lookup: a key with
+  multiple live records still selects nothing, and a denied record is not
+  selected.
+- `find()`'s `agent_id` is both the caller identity and the author filter, so a
+  permitted caller cannot *list* another author's records, though it can still
+  `get()` them by key. This is documented on the method; separating the two
+  would be an API change.
+
+  Retention is consumer-defined: superseded rows are archived, never decayed,
+  deduplicated, consolidated or deleted by the library.
+
+### Fixed
+- **MCP server imports under `mcp` 2.x.** `mcp.server.fastmcp.FastMCP` was renamed
+  to `mcp.server.mcpserver.MCPServer`. The import now falls back to the new name,
+  so the optional `mcp` extra works on both majors without pinning either. All 12
+  MCP tests pass on `mcp` 2.3.0 and the module still imports on 1.30.0.
+
 ## [0.10.0] — 2026-11-27
 
 ### Added

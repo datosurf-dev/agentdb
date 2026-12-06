@@ -476,6 +476,13 @@ class AgentDB:
         self.audit_log = AuditLog(db_path)
         self._system = SystemStats(db_path)
 
+        # Neutral asset view over the same store. Additive: it shares the store
+        # and the permission router, changes no existing behaviour, and gives
+        # callers a way to manage assets without inheriting the ranking and
+        # lifecycle strategy baked into ``retrieve()``.
+        from .assets import AssetAPI
+        self.assets = AssetAPI(self)
+
         # Initialize outcomes table
         self._init_outcomes_table()
 
@@ -793,8 +800,14 @@ class AgentDB:
         observed_at: Optional["datetime"] = None,
         effective_from: Optional["datetime"] = None,
         effective_until: Optional["datetime"] = None,
+        kind: str = "source",
+        replace: bool = False,
     ) -> MemoryRecord:
         """Write a memory record.
+
+        ``kind`` is the asset type used by the neutral ``db.assets`` API. It
+        defaults to ``"source"``, the store's existing default, so every current
+        caller is unaffected.
 
         ``approval`` (OD-2): a trusted host may submit verified approval evidence
         as ``{principal, mechanism, timestamp, digest}``. If present and its
@@ -802,6 +815,17 @@ class AgentDB:
         human authority. Without it, ``origin="human_approved"`` is only
         *asserted* authority. A caller cannot escalate to verified authority by
         passing an origin string alone.
+
+        ``replace`` (SPEC-007 §A3): when true, the write is *atomic replacement*
+        within the identity scope ``(key, agent_id)`` — any live record in that
+        scope is archived in the same transaction as the insert, so exactly one
+        live asset remains. **Conflict detection is skipped on this path**: a
+        replacement is a deliberate supersession, not an unnoticed disagreement,
+        and interpreting it would be the caller's strategy, not the store's.
+
+        ``replace=False`` (the default) is byte-identical to the previous
+        behaviour, including conflict detection, so every existing caller is
+        unaffected.
         """
         if infer:
             if self._infer_fn is None:
@@ -848,6 +872,7 @@ class AgentDB:
             observed_at=observed_at,
             effective_from=effective_from,
             effective_until=effective_until,
+            kind=kind,
         )
 
         # FINAL-HARDENING §4: caller-supplied approval metadata is stored as
@@ -864,8 +889,13 @@ class AgentDB:
             ap["verified"] = False
             record.approval = ap
 
-        # Conflict detection: check before persisting
-        existing = self._store.get_by_key(key)
+        # Conflict detection: check before persisting.
+        #
+        # ``replace=True`` skips it deliberately: the caller has stated that the
+        # new value supersedes the old one, so a "temporal conflict" row would be
+        # an interpretation of a decision already made. Nothing else on this path
+        # changes — authorization above, provenance below, audit after.
+        existing = None if replace else self._store.get_by_key(key)
         if existing is not None and not existing.archived:
             conflict = ConflictDetector().check(new_record=record, existing=existing)
             if conflict is not None:
@@ -893,7 +923,10 @@ class AgentDB:
                     },
                 )
 
-        self._store.write(record)
+        if replace:
+            self._store.write_replacing(record)
+        else:
+            self._store.write(record)
 
         # Expand session profile with this write's repo and request type
         if session_id and session_id in self._session_profiles:

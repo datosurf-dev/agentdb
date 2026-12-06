@@ -348,6 +348,66 @@ class MemoryStore:
                 rec.archived = True
         return canonical
 
+    def write_replacing(self, record: "MemoryRecord") -> "MemoryRecord":
+        """Insert ``record`` as the only live asset for its identity scope.
+
+        Identity scope is ``(key, agent_id)``. Any live record in that scope is
+        archived **in the same transaction** as the insert, so a reader never
+        observes two live assets under one identity, and a crash cannot leave
+        the old row archived without its replacement.
+
+        Why explicit ``UPDATE`` + ``INSERT`` rather than ``INSERT OR REPLACE``
+        (measured on this schema): ``memories.id`` is the PRIMARY KEY and there
+        is **no uniqueness constraint on ``key``**, so ``INSERT OR REPLACE``
+        replaces *by id*. With a fresh id it inserts a third duplicate row and
+        dedupes nothing; with a reused id it silently overwrites the previous
+        row, destroying the id that ``source_record_ids``, ``conflict_id`` and
+        relation records point at. Archiving-then-inserting preserves the old
+        row (identity, provenance, relationships) and still guarantees one live
+        asset per scope.
+
+        No conflict detection, scoring, reinforcement or interpretation happens
+        here or in the caller's path; this is a storage mechanism only.
+        """
+        import sqlite3 as _sqlite3
+
+        from .sqlite_connection import connect as _connect
+
+        conn = _connect(self._db_path, timeout=30.0)
+        retired_ids: list[str] = []
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute(
+                    "SELECT id FROM memories WHERE key = ? AND agent_id = ? "
+                    "AND archived = 0",
+                    (record.key, record.agent_id),
+                ).fetchall()
+                retired_ids = [row["id"] for row in rows]
+                if retired_ids:
+                    conn.executemany(
+                        "UPDATE memories SET archived = 1 WHERE id = ?",
+                        [(rid,) for rid in retired_ids],
+                    )
+                conn.execute(self._INSERT_SQL, self._record_params(record))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+        # Reflect the committed change in the in-memory cache, mirroring
+        # write_canonical_atomic: the new record becomes live, the retired ones
+        # are marked archived so get_by_key/select_unique agree with the file.
+        self._by_id[record.id] = record
+        for rid in retired_ids:
+            rec = self._by_id.get(rid)
+            if rec is not None:
+                rec.archived = True
+        return record
+
     def get_by_key(self, key: str) -> Optional[MemoryRecord]:
         for record in self._by_id.values():
             if record.key == key and not record.archived:
